@@ -5,3 +5,6 @@ data/*
 *.pyc
 *.png
 __pycache__/
+logs_*/
+*.bak*
+*.lock

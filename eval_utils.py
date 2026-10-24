@@ -27,6 +27,8 @@ from models.dape_alibi import DAPEALiBiTransformer, DAPEALiBiModelArgs
 from models.cope import CoPETransformer, CoPEModelArgs
 from models.cope_ssmax import CoPESSMaxTransformer, CoPESSMaxModelArgs
 from models.dape_alibi_ssmax import DAPEALiBiSSMaxTransformer, DAPEALiBiSSMaxModelArgs
+from models.dape_alibi_noresid import DAPEALiBiNoResidTransformer
+from models.dape_alibi_eq2 import DAPEALiBiEq2Transformer, DAPEALiBiEq2ModelArgs
 
 
 class PasskeyEvaluator:
@@ -499,6 +501,8 @@ class Evaluator:
             "dape_alibi":   (DAPEALiBiModelArgs,    DAPEALiBiTransformer    ),
             "cope":         (CoPEModelArgs,         CoPETransformer         ),
             "cope_ssmax":   (CoPESSMaxModelArgs,    CoPESSMaxTransformer    ),
+            "dape_alibi_noresid": (DAPEALiBiModelArgs, DAPEALiBiNoResidTransformer),
+            "dape_alibi_eq2":   (DAPEALiBiEq2ModelArgs, DAPEALiBiEq2Transformer  ),
             "dape_alibi_ssmax": (DAPEALiBiSSMaxModelArgs, DAPEALiBiSSMaxTransformer),
         }[args['args']['position_encoding']]
         model_dict = torch.load(os.path.join(dir, f'model.pt'))

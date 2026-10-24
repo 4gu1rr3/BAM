@@ -92,7 +92,7 @@ class Attention(nn.Module):
 
         ssmax_mul = section_log_len * self.seq_scale
         def score_mod(score, b, h, q_idx, kv_idx):
-            return (score * ssmax_mul[b, h, q_idx]) + slopes[h]*(kv_idx-q_idx)
+            return (score + slopes[h]*(kv_idx-q_idx)) * ssmax_mul[b, h, q_idx]
 
         output = flex_attention(queries, keys, values, score_mod=score_mod, block_mask=mask,
                                 kernel_options = {
@@ -179,7 +179,8 @@ class ALiBiSSMaxTransformer(nn.Module):
         slopes = self.get_slopes(params.n_heads)
         self.register_buffer("slopes", torch.tensor(slopes).reshape(params.n_heads), persistent=False)
 
-    def forward(self, tokens: torch.Tensor, seq_codes: Optional[torch.Tensor] = None):
+    def forward(self, tokens: torch.Tensor, seq_codes: Optional[torch.Tensor] = None,
+                return_hidden: bool = False):
         bsz, seqlen = tokens.shape
         h = self.tok_embeddings(tokens)
 
@@ -207,6 +208,8 @@ class ALiBiSSMaxTransformer(nn.Module):
         for layer in self.layers:
             h = layer(h, mask, section_log_len,  self.slopes)
         h = self.norm(h)
+        if return_hidden:
+            return h
         output = self.output(h).float()
         return output
     

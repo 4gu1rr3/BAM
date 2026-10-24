@@ -37,6 +37,13 @@ class SSMaxBATModelArgs:
     prior_gain_init: float = 0.0
     prior_dir_init: str = "zeros"
 
+    # beta = beta_max * tanh(beta_raw / beta_max): teto suave e simetrico em |beta|,
+    # ~identidade perto de 0 (init e valores pequenos nao mudam). 0 desliga.
+    prior_beta_max: float = 0.0
+    # Ablacao do TCC: "alpha" ou "beta" troca o parametro contextual por um escalar
+    # aprendivel por cabeca, como no BAM. "" = CA-BAM completo.
+    prior_static: str = ""
+
 class RMSNorm(torch.nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6, affine: bool = True):
         super().__init__()
@@ -75,9 +82,20 @@ class NormLinear(nn.Module):
 
 class AttentionPrior(nn.Module):
     def __init__(self, n_heads: int, dim: int, hidden_dim: int, train_theta_alpha: bool = True, train_theta_beta: bool = True, train_theta_mu: bool = False,
-                 prior_gain_init: float = 0.0, prior_dir_init: str = "zeros"):
+                 prior_gain_init: float = 0.0, prior_dir_init: str = "zeros",
+                 prior_beta_max: float = 0.0, prior_static: str = ""):
         super().__init__()
         self.eps = 1e-5
+        if prior_static not in ("", "alpha", "beta"):
+            raise ValueError(f"prior_static desconhecido: {prior_static!r} ('' | alpha | beta)")
+        self.beta_max = float(prior_beta_max)
+        self.static = prior_static
+        # Mesma init neutra do caminho contextual: alpha_raw=0 -> softplus(0), beta=0.
+        # O canal correspondente do NormLinear continua sendo calculado e so e ignorado.
+        if prior_static == "alpha":
+            self.alpha_static = nn.Parameter(torch.zeros(1, n_heads, 1))
+        elif prior_static == "beta":
+            self.beta_static = nn.Parameter(torch.zeros(1, n_heads, 1))
         self.train_theta_alpha = train_theta_alpha
         self.train_theta_beta = train_theta_beta
         self.train_theta_mu = train_theta_mu
@@ -92,7 +110,8 @@ class AttentionPrior(nn.Module):
     def prior_ceiling(self):
         g = self.mlp[-1].gain.detach().float().view(self.n_heads, 3).abs()
         y = g * self.dim**0.5
-        return F.softplus(y[:, 0]), y[:, 1], 2.0 * torch.sinh(y[:, 2])
+        y_beta = self.beta_max * torch.tanh(y[:, 1] / self.beta_max) if self.beta_max > 0 else y[:, 1]
+        return F.softplus(y[:, 0]), y_beta, 2.0 * torch.sinh(y[:, 2])
 
     def forward(self, x:torch.Tensor) -> torch.Tensor:
 
@@ -102,9 +121,15 @@ class AttentionPrior(nn.Module):
         pos_emb = pos_emb.view(bs, seqlen, self.n_heads, 3).transpose(1,2)
 
         alpha_raw = pos_emb[..., 0] if self.train_theta_alpha else pos_emb[..., 0].detach()
+        if self.static == "alpha":
+            alpha_raw = self.alpha_static.expand(bs, -1, seqlen)
         # alpha = alpha_raw.exp()
         alpha = F.softplus(alpha_raw)
         beta = pos_emb[..., 1] if self.train_theta_beta else pos_emb[..., 1].detach()
+        if self.static == "beta":
+            beta = self.beta_static.expand(bs, -1, seqlen)
+        if self.beta_max > 0:
+            beta = self.beta_max * torch.tanh(beta / self.beta_max)
         mu_raw = pos_emb[..., 2] if self.train_theta_mu else pos_emb[..., 2].detach()
         mu = mu_raw.exp() - mu_raw.neg().exp()
 
@@ -154,7 +179,7 @@ class BayesianAttention(nn.Module):
 
         self.local_positional_encoding = not args.global_positional_encoding
         if self.local_positional_encoding:
-            self.prior = AttentionPrior(n_heads=args.n_heads, dim=args.dim, hidden_dim=args.mlp_width, train_theta_alpha=args.train_theta_alpha, train_theta_beta=args.train_theta_beta, train_theta_mu=args.train_theta_mu, prior_gain_init=args.prior_gain_init, prior_dir_init=args.prior_dir_init)
+            self.prior = AttentionPrior(n_heads=args.n_heads, dim=args.dim, hidden_dim=args.mlp_width, train_theta_alpha=args.train_theta_alpha, train_theta_beta=args.train_theta_beta, train_theta_mu=args.train_theta_mu, prior_gain_init=args.prior_gain_init, prior_dir_init=args.prior_dir_init, prior_beta_max=args.prior_beta_max, prior_static=args.prior_static)
 
 
     def forward(

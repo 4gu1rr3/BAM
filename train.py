@@ -38,9 +38,12 @@ from models.cabam_gated_ssmax import SSMaxBATransformer as CABAMGatedTransformer
 from models.cabam_wnorm_ssmax import SSMaxBATransformer as CABAMWNormTransformer, SSMaxBATModelArgs as CABAMWNormModelArgs
 from models.cabam_wnorm import SSMaxBATransformer as CABAMWNormNoSSTransformer, SSMaxBATModelArgs as CABAMWNormNoSSModelArgs
 from models.dape_alibi import DAPEALiBiTransformer, DAPEALiBiModelArgs
+from models.cable import CABLEModelArgs, CABLETransformer
 from models.cope import CoPETransformer, CoPEModelArgs
 from models.cope_ssmax import CoPESSMaxTransformer, CoPESSMaxModelArgs
 from models.dape_alibi_ssmax import DAPEALiBiSSMaxTransformer, DAPEALiBiSSMaxModelArgs
+from models.dape_alibi_noresid import DAPEALiBiNoResidTransformer
+from models.dape_alibi_eq2 import DAPEALiBiEq2Transformer, DAPEALiBiEq2ModelArgs
 from models.dape_alibi_ssmax_pein import DAPEALiBiSSMaxPEInTransformer, DAPEALiBiSSMaxPEInModelArgs
 from models.dape_alibi_ssmax_pein import PROBE as _PEIN_PROBE
 
@@ -142,7 +145,7 @@ if __name__ == "__main__":
     # file system input / output
     parser.add_argument("--dataset", type=str, default="10B", help="data/ directory containing the training data")
     parser.add_argument("--log_dir", type=str, default="logs", help="output directory to which to write logs and checkpoints")
-    parser.add_argument("--position_encoding", type=str, default="nope", help="nope|nope_ssmax|sinusoidal|sinusoidal_ssmax|rotary|rotary_ssmax|alibi|alibi_ssmax|bam|bam_ssmax|cabam|cabam_wnorm|cabam_wnorm_ssmax|dape_alibi|dape_alibi_ssmax|cope|cope_ssmax")
+    parser.add_argument("--position_encoding", type=str, default="nope", help="nope|nope_ssmax|sinusoidal|sinusoidal_ssmax|rotary|rotary_ssmax|alibi|alibi_ssmax|bam|bam_ssmax|cabam|cabam_wnorm|cabam_wnorm_ssmax|dape_alibi|dape_alibi_noresid|dape_alibi_eq2|dape_alibi_ssmax|cope|cope_ssmax|cable")
     parser.add_argument("--model_size", type=str, default="l12", help="l6|l8|l12|l15|l18|l24")
     # Bayesian Attention Mechanism arguments
     parser.add_argument("--global_prior", action=argparse.BooleanOptionalAction, help="whether to use a global prior for BAM")
@@ -158,6 +161,8 @@ if __name__ == "__main__":
     parser.add_argument("--beta_scale_init", type=float, default=0.0, help="cabam_gated_ssmax: initial value of beta's per-head scale, sign free. Default 0.0 keeps beta=0 at init, identical to plain CABAM -- note this also makes alpha's gradient exactly zero at step 0 (beta=0 => prior constant in kv => cancels in the softmax)")
     parser.add_argument("--prior_scale_weight_decay", type=float, default=None, help="cabam_gated_ssmax: weight decay for the per-head prior scales only (alpha_scale/beta_scale), so their leash can be swept apart from the prior MLP's. Defaults to --prior_weight_decay")
     parser.add_argument("--prior_gain_init", type=float, default=0.0, help="cabam_wnorm_ssmax: initial gain of the prior's NormLinear, one per (head, param). 0.0 reproduces plain CABAM's neutral init (alpha=softplus(0)=0.6931, beta=0, mu=0). The prior's MLP is a SINGLE NormLinear reading the attention_norm output directly, so the geometric ceiling it implies is |pre-activation| <= gain*sqrt(dim) = 27.71*gain at dim 768 (NOT sqrt(mlp_width): mlp_width is unused by this model); alpha's measured range on l12/version_04 (--prior_weight_decay 20) was [0.21, 3.49], i.e. |pre-activation| <~ 3.5, which corresponds to gain ~ 0.126")
+    parser.add_argument("--prior_beta_max", type=float, default=0.0, help="cabam_wnorm(_ssmax): soft ceiling on |beta|, beta = B*tanh(beta_raw/B). ~identity near 0, so the init is unchanged. 0 disables. Motivation: cabam_wnorm (no SSMax) hit grad norm inf at step ~255 right after one head's beta jumped 2.6->4.4 in a single step (Sout/972)")
+    parser.add_argument("--prior_static", type=str, default="", choices=["", "alpha", "beta"], help="cabam_wnorm(_ssmax), TCC ablation: replaces the content-dependent alpha (or beta) with one learnable scalar per head, as in BAM, with the same neutral init. '' = full CA-BAM. mu is already static (train_theta_mu=False)")
     parser.add_argument("--prior_dir_init", type=str, default="zeros", choices=["zeros", "randn", "orthogonal"], help="cabam_wnorm_ssmax: direction init of the prior's NormLinear. The row norm cancels in the forward, so this only picks directions; 'orthogonal' (unit rows, mutually orthogonal) spreads them most, 'randn' is unit-row in expectation, 'zeros' is the singularity of the parameterization -- with --prior_gain_init 0 both gradients vanish and the layer never leaves the origin.")
     parser.add_argument("--prior_clamp", type=float, default=0.0, help="cabam_gated_ssmax: hard floor on the positional prior, clamp(prior, min=-PRIOR_CLAMP). Where the prior saturates the gradient wrt alpha is exactly zero, so alpha stops growing on its own instead of being held back by weight decay. 0 disables. On l12/version_04 ~40%% of (head,token) pairs reach below -30 at their farthest kv position")
     parser.add_argument("--param_trace", type=str, default=None, help="diagnostico: arquivo .pt onde gravar, a cada step, o seq_scale por cabeca e a norma do gradiente por tensor (PRE-clip). Desligado por padrao")
@@ -178,6 +183,7 @@ if __name__ == "__main__":
     parser.add_argument("--max_tokens_per_step", type=int, default=None, help="maximum number of tokens per step")
     # workload (number of steps)
     parser.add_argument("--num_iterations", type=int, required=True, help="number of iterations to run")
+    parser.add_argument("--stop_at_step", type=int, default=0, help="stop early at this step (with a final val), keeping the lr schedule of --num_iterations. 0 disables")
     # optimization
     parser.add_argument("--learning_rate", type=float, default=1e-4, help="learning rate warmup iterations")
     parser.add_argument("--warmup_iters", type=int, default=0, help="learning rate warmup iterations, not needed due to the use of RAdam optimizer")
@@ -233,8 +239,8 @@ if __name__ == "__main__":
     assert args.position_encoding in {"rotary", "rotary_ssmax", "sinusoidal", "sinusoidal_ssmax", 
                                       "alibi", "alibi_ssmax", "bam", "bam_ssmax", "nope", "nope_ssmax", 
                                       "cabam", "cabam_ssmax", "cabam_gated_ssmax", "cabam_wnorm_ssmax", "cabam_wnorm",
-                                      "dape_alibi", "cope",
-                                      "dape_alibi_ssmax", "cope_ssmax", "dape_alibi_ssmax_pein"}
+                                      "dape_alibi", "dape_alibi_noresid", "cope",
+                                      "dape_alibi_ssmax", "cope_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2", "cable"}
     # assert only one of min_tokens_per_step, tokens_per_step, max_tokens_per_step is set
     assert sum([args.min_tokens_per_step is not None, 
                 args.tokens_per_step is not None, 
@@ -336,7 +342,10 @@ if __name__ == "__main__":
         "cabam_wnorm":      (CABAMWNormNoSSModelArgs, CABAMWNormNoSSTransformer  ),
         "dape_alibi":       (DAPEALiBiModelArgs,    DAPEALiBiTransformer         ),
         "cope":             (CoPEModelArgs,         CoPETransformer              ),
+        "cable":            (CABLEModelArgs,        CABLETransformer             ),
         "cope_ssmax":       (CoPESSMaxModelArgs,    CoPESSMaxTransformer         ),
+        "dape_alibi_noresid": (DAPEALiBiModelArgs,  DAPEALiBiNoResidTransformer  ),
+        "dape_alibi_eq2":   (DAPEALiBiEq2ModelArgs, DAPEALiBiEq2Transformer      ),
         "dape_alibi_ssmax": (DAPEALiBiSSMaxModelArgs, DAPEALiBiSSMaxTransformer  ),
         "dape_alibi_ssmax_pein": (DAPEALiBiSSMaxPEInModelArgs, DAPEALiBiSSMaxPEInTransformer),
     }[args.position_encoding]
@@ -372,15 +381,17 @@ if __name__ == "__main__":
     if args.position_encoding in {"cabam_wnorm_ssmax", "cabam_wnorm"}:
         model_config.prior_gain_init = args.prior_gain_init
         model_config.prior_dir_init = args.prior_dir_init
+        model_config.prior_beta_max = args.prior_beta_max
+        model_config.prior_static = args.prior_static
     if args.position_encoding == "cabam_gated_ssmax":
         model_config.alpha_scale_init = args.alpha_scale_init
         model_config.beta_scale_init = args.beta_scale_init
         model_config.prior_clamp = args.prior_clamp
     if "ssmax" in args.position_encoding:
         model_config.seq_scale = not args.no_seq_scale
-    if args.position_encoding in {"cope", "dape_alibi", "cope_ssmax", "dape_alibi_ssmax", "dape_alibi_ssmax_pein"}:
+    if args.position_encoding in {"cope", "dape_alibi", "dape_alibi_noresid", "cope_ssmax", "dape_alibi_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2"}:
         model_config.grad_checkpoint = bool(args.grad_checkpoint)
-    if args.position_encoding in {"dape_alibi", "dape_alibi_ssmax", "dape_alibi_ssmax_pein"}:
+    if args.position_encoding in {"dape_alibi", "dape_alibi_noresid", "dape_alibi_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2"}:
         model_config.dape_mlp_width = args.dape_mlp_width
     if args.position_encoding in {"cope", "cope_ssmax"}:
         model_config.cope_npos_max = args.cope_npos_max
@@ -562,6 +573,10 @@ if __name__ == "__main__":
 
         t0 = time.time()
         last_step = (step == num_iterations + step_correction)
+        # --stop_at_step encerra cedo (com val final) sem mexer no cronograma de lr,
+        # que continua sendo o de --num_iterations. Usado nos smokes de estabilidade.
+        if args.stop_at_step > 0 and step == args.stop_at_step + step_correction:
+            last_step = True
 
         # once in a while evaluate the validation dataset
         if (args.val_loss_every > 0 \

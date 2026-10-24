@@ -212,7 +212,8 @@ class RotarySSMaxTransformer(nn.Module):
             params.rope_theta,
         )
 
-    def forward(self, tokens: torch.Tensor, seq_codes: Optional[torch.Tensor] = None):
+    def forward(self, tokens: torch.Tensor, seq_codes: Optional[torch.Tensor] = None,
+                return_hidden: bool = False):
         bsz, seqlen = tokens.shape
         h = self.tok_embeddings(tokens)
         if seqlen < 2*self.params.max_seq_len:
@@ -250,5 +251,7 @@ class RotarySSMaxTransformer(nn.Module):
         for layer in self.layers:
             h = layer(h, freqs_cis, mask, section_log_len)
         h = self.norm(h)
+        if return_hidden:
+            return h
         output = self.output(h).float()
         return output
