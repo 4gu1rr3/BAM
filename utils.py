@@ -315,6 +315,14 @@ class StateMonitor:
                 # checkpoint(self.model, rank=self.rank)
                 self.save_model()
                 self.save_optimizer()
+                # (14/12) Snapshots da trajetoria, so se CABAM_KEEP_EVERY>0 no ambiente (fora do
+                # args.json, para o run continuar "igual em tudo"). Copia o model.pt recem-salvo;
+                # nao toca em RNG, dados nem pesos.
+                keep = int(os.environ.get("CABAM_KEEP_EVERY", "0") or 0)
+                if keep > 0 and step % keep == 0:
+                    import shutil
+                    shutil.copyfile(os.path.join(self.log_dir, 'model.pt'),
+                                    os.path.join(self.log_dir, f'model_step{step:05d}.pt'))
         
     
     def log_val(self, step, loss):

@@ -29,6 +29,10 @@ from models.cope_ssmax import CoPESSMaxTransformer, CoPESSMaxModelArgs
 from models.dape_alibi_ssmax import DAPEALiBiSSMaxTransformer, DAPEALiBiSSMaxModelArgs
 from models.dape_alibi_noresid import DAPEALiBiNoResidTransformer
 from models.dape_alibi_eq2 import DAPEALiBiEq2Transformer, DAPEALiBiEq2ModelArgs
+from models.cable import CABLEModelArgs, CABLETransformer
+from models.kerple_ssmax import KerpleSSMaxModelArgs, KerpleSSMaxTransformer
+from models.cable_ssmax import CABLESSMaxModelArgs, CABLESSMaxTransformer
+from models.dape_kerple_ssmax import DAPEKerpleSSMaxModelArgs, DAPEKerpleSSMaxTransformer
 
 
 class PasskeyEvaluator:
@@ -262,7 +266,12 @@ class PerplexityEvaluator:
 
         assert seq_len % window_size == 0, f"seq_len {seq_len} must be divisible by window_size {window_size}"
 
-        if dataset_dir == 'wikipedia':
+        # Cache em disco dos artigos selecionados (evita o HF 429 do streaming).
+        wiki_cache = os.path.join('data', 'wikipedia_cache', f'wiki_{seq_len}_{wiki_articles}.pt')
+        if dataset_dir == 'wikipedia' and os.path.exists(wiki_cache):
+            self.tokens = torch.load(wiki_cache)
+            print(f"Loaded {len(self.tokens)}/{wiki_articles} articles from cache {wiki_cache}", flush=True)
+        elif dataset_dir == 'wikipedia':
             tokenizer = AutoTokenizer.from_pretrained('mistralai/Mistral-7B-Instruct-v0.3')
             # Streaming avoids materializing/downloading the full ~20GB split
             # just to find a handful of long-enough articles.
@@ -293,6 +302,9 @@ class PerplexityEvaluator:
             if len(tokens) < wiki_articles:
                 flush(batch)
             self.tokens = torch.tensor(tokens).long()
+            if len(tokens) >= wiki_articles:
+                os.makedirs(os.path.dirname(wiki_cache), exist_ok=True)
+                torch.save(self.tokens, wiki_cache)
 
                 
         else:
@@ -504,6 +516,11 @@ class Evaluator:
             "dape_alibi_noresid": (DAPEALiBiModelArgs, DAPEALiBiNoResidTransformer),
             "dape_alibi_eq2":   (DAPEALiBiEq2ModelArgs, DAPEALiBiEq2Transformer  ),
             "dape_alibi_ssmax": (DAPEALiBiSSMaxModelArgs, DAPEALiBiSSMaxTransformer),
+            "cable":        (CABLEModelArgs,        CABLETransformer        ),
+            "cable_ssmax":  (CABLESSMaxModelArgs,   CABLESSMaxTransformer   ),
+            "nape_ssmax":   (ALiBiSSMaxModelArgs,   ALiBiSSMaxTransformer   ),
+            "kerple_ssmax": (KerpleSSMaxModelArgs,  KerpleSSMaxTransformer  ),
+            "dape_kerple_ssmax": (DAPEKerpleSSMaxModelArgs, DAPEKerpleSSMaxTransformer),
         }[args['args']['position_encoding']]
         model_dict = torch.load(os.path.join(dir, f'model.pt'))
         model = Transformer(ModelArgs(**args['model_args']))

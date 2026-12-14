@@ -128,7 +128,7 @@ class Attention(nn.Module):
                 if mask is not None:
                     gate_logits = gate_logits + mask
 
-            scores = qk + cope_module(queries, gate_logits)
+            scores = qk.float() + cope_module(queries, gate_logits).float()
 
         if section_log_len is not None:
             scores = scores * section_log_len * self.seq_scale.unsqueeze(-1)

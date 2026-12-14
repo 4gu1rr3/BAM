@@ -5,7 +5,7 @@ from typing import Optional, Tuple
 import torch
 from torch import nn
 import torch.nn.functional as F
-from torch.nn.attention.flex_attention import flex_attention
+from torch.nn.attention.flex_attention import flex_attention, AuxRequest
 from torch.nn.attention.flex_attention import create_block_mask
 
 
@@ -43,6 +43,20 @@ class SSMaxBATModelArgs:
     # Ablacao do TCC: "alpha" ou "beta" troca o parametro contextual por um escalar
     # aprendivel por cabeca, como no BAM. "" = CA-BAM completo.
     prior_static: str = ""
+    # Softmax com eps fixo no denominador: p_i = e^{s_i} / (eps + sum_j e^{s_j}),
+    # o mesmo que uma chave extra com logit ln(eps) e valor 0. 0 desliga.
+    softmax_eps: float = 0.0
+    # Teto C no expoente do prior: (|d|+eps)^beta vira exp(min(beta*ln(|d|+eps), C)).
+    # Em fp32 a diagonal (1e-5)^beta estoura para beta < -7.706, e a derivada em beta
+    # (t*ln(1e-5)) para beta < -7.494; o backward do nan_to_num faz 0*inf = NaN
+    # (job 1122 parou assim no step 637, beta_min -7.509). Com C=80, t <= e^80 = 5.5e34
+    # e t*|ln(...)|*alpha continua finito. Abaixo do teto e so exp(beta*ln) no lugar do pow.
+    # 0 desliga (caminho original, bit a bit).
+    prior_pow_clamp: float = 0.0
+    # Piso c da norma de linha no NormLinear do prior: saida = g*(Wx)/max(||W||, c).
+    # Com ||W|| < c a camada e um linear comum de escala g/c, sem a singularidade da
+    # weight norm em W=0 (init sem direcao, --prior_dir_init zeros). 1e-6 = original.
+    prior_norm_clamp: float = 1e-6
 
 class RMSNorm(torch.nn.Module):
     def __init__(self, dim: int, eps: float = 1e-6, affine: bool = True):
@@ -60,8 +74,9 @@ class RMSNorm(torch.nn.Module):
 
 class NormLinear(nn.Module):
     def __init__(self, d_in: int, d_out: int, bias: bool = False, gain_init: float = 1.0,
-                 dir_init: str = "zeros"):
+                 dir_init: str = "zeros", norm_clamp: float = 1e-6):
         super().__init__()
+        self.norm_clamp = float(norm_clamp)
         if dir_init == "zeros":
             w = torch.zeros(d_out, d_in)
         elif dir_init == "randn":
@@ -78,23 +93,26 @@ class NormLinear(nn.Module):
 
     def forward(self, x):
         y = F.linear(x, self.weight, self.bias)
-        return self.gain * (y / self.weight.norm(dim=1).clamp_min(1e-6))
+        return self.gain * (y / self.weight.norm(dim=1).clamp_min(self.norm_clamp))
 
 class AttentionPrior(nn.Module):
     def __init__(self, n_heads: int, dim: int, hidden_dim: int, train_theta_alpha: bool = True, train_theta_beta: bool = True, train_theta_mu: bool = False,
                  prior_gain_init: float = 0.0, prior_dir_init: str = "zeros",
-                 prior_beta_max: float = 0.0, prior_static: str = ""):
+                 prior_beta_max: float = 0.0, prior_static: str = "", prior_norm_clamp: float = 1e-6):
         super().__init__()
         self.eps = 1e-5
-        if prior_static not in ("", "alpha", "beta"):
-            raise ValueError(f"prior_static desconhecido: {prior_static!r} ('' | alpha | beta)")
+        if prior_static not in ("", "alpha", "beta", "alpha,beta"):
+            raise ValueError(f"prior_static desconhecido: {prior_static!r} ('' | alpha | beta | alpha,beta)")
         self.beta_max = float(prior_beta_max)
         self.static = prior_static
+        # "alpha,beta": os dois estaticos (como no BAM); so o mu continua contextual.
+        self.static_alpha = prior_static in ("alpha", "alpha,beta")
+        self.static_beta = prior_static in ("beta", "alpha,beta")
         # Mesma init neutra do caminho contextual: alpha_raw=0 -> softplus(0), beta=0.
         # O canal correspondente do NormLinear continua sendo calculado e so e ignorado.
-        if prior_static == "alpha":
+        if self.static_alpha:
             self.alpha_static = nn.Parameter(torch.zeros(1, n_heads, 1))
-        elif prior_static == "beta":
+        if self.static_beta:
             self.beta_static = nn.Parameter(torch.zeros(1, n_heads, 1))
         self.train_theta_alpha = train_theta_alpha
         self.train_theta_beta = train_theta_beta
@@ -103,7 +121,8 @@ class AttentionPrior(nn.Module):
         self.hidden_dim = hidden_dim
         self.dim = dim
         self.mlp = nn.Sequential(
-            NormLinear(dim, 3*n_heads, bias=False, gain_init=prior_gain_init, dir_init=prior_dir_init),
+            NormLinear(dim, 3*n_heads, bias=False, gain_init=prior_gain_init, dir_init=prior_dir_init,
+                       norm_clamp=prior_norm_clamp),
         )
     
     @torch.no_grad()
@@ -121,12 +140,12 @@ class AttentionPrior(nn.Module):
         pos_emb = pos_emb.view(bs, seqlen, self.n_heads, 3).transpose(1,2)
 
         alpha_raw = pos_emb[..., 0] if self.train_theta_alpha else pos_emb[..., 0].detach()
-        if self.static == "alpha":
+        if self.static_alpha:
             alpha_raw = self.alpha_static.expand(bs, -1, seqlen)
         # alpha = alpha_raw.exp()
         alpha = F.softplus(alpha_raw)
         beta = pos_emb[..., 1] if self.train_theta_beta else pos_emb[..., 1].detach()
-        if self.static == "beta":
+        if self.static_beta:
             beta = self.beta_static.expand(bs, -1, seqlen)
         if self.beta_max > 0:
             beta = self.beta_max * torch.tanh(beta / self.beta_max)
@@ -179,7 +198,15 @@ class BayesianAttention(nn.Module):
 
         self.local_positional_encoding = not args.global_positional_encoding
         if self.local_positional_encoding:
-            self.prior = AttentionPrior(n_heads=args.n_heads, dim=args.dim, hidden_dim=args.mlp_width, train_theta_alpha=args.train_theta_alpha, train_theta_beta=args.train_theta_beta, train_theta_mu=args.train_theta_mu, prior_gain_init=args.prior_gain_init, prior_dir_init=args.prior_dir_init, prior_beta_max=args.prior_beta_max, prior_static=args.prior_static)
+            self.prior = AttentionPrior(n_heads=args.n_heads, dim=args.dim, hidden_dim=args.mlp_width, train_theta_alpha=args.train_theta_alpha, train_theta_beta=args.train_theta_beta, train_theta_mu=args.train_theta_mu, prior_gain_init=args.prior_gain_init, prior_dir_init=args.prior_dir_init, prior_beta_max=args.prior_beta_max, prior_static=args.prior_static, prior_norm_clamp=args.prior_norm_clamp)
+        self.softmax_eps = args.softmax_eps
+        self.prior_pow_clamp = float(args.prior_pow_clamp)
+        if self.prior_pow_clamp > 0:
+            # O teto entra no score_mod como tensor 0-d capturado, nao como float: um float
+            # da closure vira simbolico quando o mesmo processo chama o flex com valores
+            # diferentes (p.ex. dois modelos num eval) e o dynamo falha
+            # (PendingUnbackedSymbolNotFound). Nao persistente: fora do state_dict.
+            self.register_buffer("pow_max", torch.tensor(self.prior_pow_clamp), persistent=False)
 
 
     def forward(
@@ -207,20 +234,37 @@ class BayesianAttention(nn.Module):
         
         alpha_t, beta_t, mu_t = _materialize(alpha_t, beta_t, mu_t)
 
+        # (|d|+eps)^beta. Com teto: exp(min(beta*ln(|d|+eps), C)); o if fica fora do
+        # score_mod para o caminho sem teto ser exatamente o original.
+        if self.prior_pow_clamp > 0:
+            pow_max = self.pow_max
+            def prior_pow(d, beta):
+                return torch.exp(torch.minimum(beta * torch.log(d), pow_max))
+        else:
+            def prior_pow(d, beta):
+                return d ** beta
+
         def score_mod(score, b, h, q_idx, kv_idx):
             alpha = alpha_t[b, h, q_idx]
             beta = beta_t[b, h, q_idx]
             mu = mu_t[b, h, q_idx]
 
             b_pos = kv_idx - q_idx - mu
-            prior = -((b_pos.abs() + self.prior.eps) ** beta) * alpha
+            prior = -prior_pow(b_pos.abs() + self.prior.eps, beta) * alpha
             
             prior = torch.nan_to_num(prior, nan=-50.0, posinf=-50.0, neginf=-50.0)
 
             return score + prior
 
 
-        output = flex_attention(queries, keys, values, score_mod=score_mod, block_mask=mask)
+        if self.softmax_eps > 0:
+            # Sem a chave extra: o flex devolve out = sum_i e^{s_i} v_i / Z e lse = ln Z,
+            # e sum_i e^{s_i} v_i / (Z + eps) = out * sigmoid(lse - ln eps). O backward
+            # Triton do flex propaga o grad do lse (delta -= grad_lse).
+            output, aux = flex_attention(queries, keys, values, score_mod=score_mod, block_mask=mask, return_aux=AuxRequest(lse=True))
+            output = (output.float() * torch.sigmoid(aux.lse - math.log(self.softmax_eps)).unsqueeze(-1)).type_as(output)
+        else:
+            output = flex_attention(queries, keys, values, score_mod=score_mod, block_mask=mask)
 
         output = output.transpose(1, 2).contiguous().view(bsz, seqlen, -1)
         return self.wo(output)

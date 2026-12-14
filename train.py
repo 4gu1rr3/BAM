@@ -39,6 +39,9 @@ from models.cabam_wnorm_ssmax import SSMaxBATransformer as CABAMWNormTransformer
 from models.cabam_wnorm import SSMaxBATransformer as CABAMWNormNoSSTransformer, SSMaxBATModelArgs as CABAMWNormNoSSModelArgs
 from models.dape_alibi import DAPEALiBiTransformer, DAPEALiBiModelArgs
 from models.cable import CABLEModelArgs, CABLETransformer
+from models.kerple_ssmax import KerpleSSMaxModelArgs, KerpleSSMaxTransformer
+from models.cable_ssmax import CABLESSMaxModelArgs, CABLESSMaxTransformer
+from models.dape_kerple_ssmax import DAPEKerpleSSMaxModelArgs, DAPEKerpleSSMaxTransformer
 from models.cope import CoPETransformer, CoPEModelArgs
 from models.cope_ssmax import CoPESSMaxTransformer, CoPESSMaxModelArgs
 from models.dape_alibi_ssmax import DAPEALiBiSSMaxTransformer, DAPEALiBiSSMaxModelArgs
@@ -105,6 +108,14 @@ class PriorStatMonitor:
                     s["layer_max"][layer_idx] = torch.maximum(s["layer_max"][layer_idx], vmax)
                     for t in self.THRESHOLDS.get(key, ()):
                         s["above"][t] += (v > t).sum()
+                    # min/max COM SINAL por (camada, cabeca), sem sync com a GPU; o argmin/argmax sai no report()
+                    sv = val.detach().float()
+                    if s["smin"] is None:
+                        H = sv.shape[1]
+                        s["smin"] = torch.full((self.n_layers, H), float("inf"), device=sv.device)
+                        s["smax"] = torch.full((self.n_layers, H), float("-inf"), device=sv.device)
+                    s["smin"][layer_idx] = torch.minimum(s["smin"][layer_idx], sv.amin(dim=(0, 2)))
+                    s["smax"][layer_idx] = torch.maximum(s["smax"][layer_idx], sv.amax(dim=(0, 2)))
         return _hook
 
     def reset(self):
@@ -116,6 +127,7 @@ class PriorStatMonitor:
                 "sum": z.clone(), "count": torch.zeros((), device=self.device),
                 "layer_max": torch.zeros(self.n_layers, device=self.device),
                 "above": {t: torch.zeros((), device=self.device) for t in self.THRESHOLDS.get(key, ())},
+                "smin": None, "smax": None,
             }
 
     def report(self):
@@ -130,6 +142,22 @@ class PriorStatMonitor:
                 frac = " ".join(f">{t:g}:{(s['above'][t] / count).item() * 100:.2f}%" for t in self.THRESHOLDS[key])
                 seg += f" | frac_{label}[{frac}]"
             parts.append(seg)
+        # extremos com sinal: valor mais negativo e mais positivo de cada parametro, com onde ocorreram
+        for key in ("a", "b", "m"):
+            s = self.stats[key]
+            if s["smin"] is None:
+                continue
+            H = s["smin"].shape[1]
+            imin, imax = int(s["smin"].argmin().item()), int(s["smax"].argmax().item())
+            parts.append(f"signed_{self.LABELS[key]}[min {s['smin'].min().item():.3e} (L{imin // H}H{imin % H}) "
+                         f"max {s['smax'].max().item():.3e} (L{imax // H}H{imax % H})]")
+        for key in ("a", "b"):
+            s = self.stats[key]
+            if s["smin"] is not None:
+                parts.append(f"layer_min_{self.LABELS[key]}=[" + ",".join(f"{v:.2f}" for v in s["smin"].amin(dim=1).tolist()) + "]")
+        # guarda o min/max com sinal por (camada, cabeca) deste step para o --prior_trace
+        self.last_signed = {self.LABELS[k]: (self.stats[k]["smin"].cpu().clone(), self.stats[k]["smax"].cpu().clone())
+                            for k in ("a", "b", "m") if self.stats[k]["smin"] is not None}
         alpha_layer_max = ",".join(f"{v:.1f}" for v in self.stats["a"]["layer_max"].tolist())
         beta_layer_max = ",".join(f"{v:.1f}" for v in self.stats["b"]["layer_max"].tolist())
         parts.append(f"layer_max_alpha=[{alpha_layer_max}]")
@@ -146,7 +174,7 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default="10B", help="data/ directory containing the training data")
     parser.add_argument("--log_dir", type=str, default="logs", help="output directory to which to write logs and checkpoints")
     parser.add_argument("--position_encoding", type=str, default="nope", help="nope|nope_ssmax|sinusoidal|sinusoidal_ssmax|rotary|rotary_ssmax|alibi|alibi_ssmax|bam|bam_ssmax|cabam|cabam_wnorm|cabam_wnorm_ssmax|dape_alibi|dape_alibi_noresid|dape_alibi_eq2|dape_alibi_ssmax|cope|cope_ssmax|cable")
-    parser.add_argument("--model_size", type=str, default="l12", help="l6|l8|l12|l15|l18|l24")
+    parser.add_argument("--model_size", type=str, default="l12", help="l6|l8|l12|l15|l18|l24|bam1b (1.1B do paper do BAM)")
     # Bayesian Attention Mechanism arguments
     parser.add_argument("--global_prior", action=argparse.BooleanOptionalAction, help="whether to use a global prior for BAM")
     parser.add_argument("--thata_beta_init", type=str, default='0', help="initial theta beta (shape) exponent for BAM, either a string, or float")
@@ -162,9 +190,13 @@ if __name__ == "__main__":
     parser.add_argument("--prior_scale_weight_decay", type=float, default=None, help="cabam_gated_ssmax: weight decay for the per-head prior scales only (alpha_scale/beta_scale), so their leash can be swept apart from the prior MLP's. Defaults to --prior_weight_decay")
     parser.add_argument("--prior_gain_init", type=float, default=0.0, help="cabam_wnorm_ssmax: initial gain of the prior's NormLinear, one per (head, param). 0.0 reproduces plain CABAM's neutral init (alpha=softplus(0)=0.6931, beta=0, mu=0). The prior's MLP is a SINGLE NormLinear reading the attention_norm output directly, so the geometric ceiling it implies is |pre-activation| <= gain*sqrt(dim) = 27.71*gain at dim 768 (NOT sqrt(mlp_width): mlp_width is unused by this model); alpha's measured range on l12/version_04 (--prior_weight_decay 20) was [0.21, 3.49], i.e. |pre-activation| <~ 3.5, which corresponds to gain ~ 0.126")
     parser.add_argument("--prior_beta_max", type=float, default=0.0, help="cabam_wnorm(_ssmax): soft ceiling on |beta|, beta = B*tanh(beta_raw/B). ~identity near 0, so the init is unchanged. 0 disables. Motivation: cabam_wnorm (no SSMax) hit grad norm inf at step ~255 right after one head's beta jumped 2.6->4.4 in a single step (Sout/972)")
-    parser.add_argument("--prior_static", type=str, default="", choices=["", "alpha", "beta"], help="cabam_wnorm(_ssmax), TCC ablation: replaces the content-dependent alpha (or beta) with one learnable scalar per head, as in BAM, with the same neutral init. '' = full CA-BAM. mu is already static (train_theta_mu=False)")
+    parser.add_argument("--prior_static", type=str, default="", choices=["", "alpha", "beta", "alpha,beta"], help="'alpha,beta' makes both static (as in BAM) and leaves only mu contextual (use with --theta_mu_trainable 1). cabam_wnorm(_ssmax), TCC ablation: replaces the content-dependent alpha (or beta) with one learnable scalar per head, as in BAM, with the same neutral init. '' = full CA-BAM. mu is already static (train_theta_mu=False)")
+    parser.add_argument("--softmax_eps", type=float, default=0.0, help="cabam_wnorm(_ssmax): fixed eps in the attention softmax denominator, p_i = e^{s_i}/(eps + sum_j e^{s_j}), i.e. an extra key with logit ln(eps) and value 0. Implemented as out*sigmoid(lse - ln eps), no extra key. 0 disables. Motivation: single-key rows (first token of each document) have p=1 and an exact grad of 0, but the flex bwd leaves a ~1e-8 residue that the prior multiplies by alpha*ln(1e5)*10^(5|beta|) when beta<0 (Sout/1076, 1078)")
+    parser.add_argument("--prior_pow_clamp", type=float, default=0.0, help="cabam_wnorm(_ssmax): ceiling C on the prior's exponent, (|d|+eps)^beta -> exp(min(beta*ln(|d|+eps), C)). In fp32 the diagonal term (1e-5)^beta overflows for beta < -7.706 and its beta-derivative t*ln(1e-5) for beta < -7.494; the nan_to_num backward then gives 0*inf = NaN (job 1122 stopped this way at step 637, beta_min -7.509). With C=80, t <= e^80 = 5.5e34 and t*|ln(...)|*alpha stays finite. Below the ceiling it only swaps pow for exp(beta*ln). 0 disables (original path, bitwise)")
+    parser.add_argument("--prior_norm_clamp", type=float, default=1e-6, help="cabam_wnorm(_ssmax): floor c on the row norm of the prior's NormLinear, out = g*(Wx)/max(||W_row||, c). With ||W_row|| < c the layer is a plain linear of scale g/c, which removes the weight-norm singularity at W=0 (direction-free init: --prior_dir_init zeros with a small --prior_gain_init). 1e-6 is the original value. Any c < 0.515 is bitwise identical on all checkpoints trained so far (smallest row norm: 0.515 in cabam_wnorm_ssmax version_02)")
     parser.add_argument("--prior_dir_init", type=str, default="zeros", choices=["zeros", "randn", "orthogonal"], help="cabam_wnorm_ssmax: direction init of the prior's NormLinear. The row norm cancels in the forward, so this only picks directions; 'orthogonal' (unit rows, mutually orthogonal) spreads them most, 'randn' is unit-row in expectation, 'zeros' is the singularity of the parameterization -- with --prior_gain_init 0 both gradients vanish and the layer never leaves the origin.")
     parser.add_argument("--prior_clamp", type=float, default=0.0, help="cabam_gated_ssmax: hard floor on the positional prior, clamp(prior, min=-PRIOR_CLAMP). Where the prior saturates the gradient wrt alpha is exactly zero, so alpha stops growing on its own instead of being held back by weight decay. 0 disables. On l12/version_04 ~40%% of (head,token) pairs reach below -30 at their farthest kv position")
+    parser.add_argument("--prior_trace", type=str, default=None, help="diagnostico: arquivo .pt onde gravar, a cada step, o min e o max COM SINAL de alpha/beta/mu por (camada, cabeca). Leve: so os tensores (n_layers, n_heads). Desligado por padrao")
     parser.add_argument("--param_trace", type=str, default=None, help="diagnostico: arquivo .pt onde gravar, a cada step, o seq_scale por cabeca e a norma do gradiente por tensor (PRE-clip). Desligado por padrao")
     parser.add_argument("--no_seq_scale", action=argparse.BooleanOptionalAction, help="whether to disable the SSMax sequence scale in BAM")
     # Contextual Position Encoding (CoPE) arguments
@@ -172,6 +204,8 @@ if __name__ == "__main__":
     parser.add_argument("--cope_gate_mode", type=str, default="attn", choices=["attn", "sep_keys"], help="how CoPE computes its gates: reuse the attention logits (attn, the paper's headline config and the only param-matched one) or a dedicated key projection (sep_keys, best PPL in the paper's Table 8 but adds one projection per layer)")
     parser.add_argument("--cope_no_share_layers", action=argparse.BooleanOptionalAction, help="give each layer its own CoPE position embeddings instead of sharing them across layers")
     # DAPE arguments
+    parser.add_argument("--nape_alibi_heads", type=int, default=0, help="nape_ssmax: numero de cabecas (as primeiras) com ALiBi; as demais sao NoPE. 0 = n_heads//2 (NAPE do paper, ICLR 2026). Ex.: 12 de 16 = 3:1")
+    parser.add_argument("--dape_no_residual", action="store_true", help="dape_kerple_ssmax: usa a Eq. 2 (QK + f(QK,B)) em vez da Eq. 3 oficial (QK + B + f(QK,B))")
     parser.add_argument("--dape_mlp_width", type=int, default=32, help="hidden width of DAPE's 2-layer LeakyReLU MLP. The paper sets D_DAPE to the number of attention heads (16 for l12); the default 32 here predates that check and is kept only so existing runs stay reproducible")
     # Memory/compute trade-off, currently wired for cope and dape_alibi only
     parser.add_argument("--grad_checkpoint", action=argparse.BooleanOptionalAction, help="recompute each layer's activations during the backward pass instead of storing them. Mathematically identical (pure recomputation), costs ~30%% wall clock, and cuts activation memory by roughly the layer count. Needed by cope/dape_alibi, which keep several [b, h, T, T] tensors per layer and do not fit in 24 GiB otherwise")
@@ -240,7 +274,8 @@ if __name__ == "__main__":
                                       "alibi", "alibi_ssmax", "bam", "bam_ssmax", "nope", "nope_ssmax", 
                                       "cabam", "cabam_ssmax", "cabam_gated_ssmax", "cabam_wnorm_ssmax", "cabam_wnorm",
                                       "dape_alibi", "dape_alibi_noresid", "cope",
-                                      "dape_alibi_ssmax", "cope_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2", "cable"}
+                                      "dape_alibi_ssmax", "cope_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2", "cable",
+                                      "nape_ssmax", "kerple_ssmax", "cable_ssmax", "dape_kerple_ssmax"}
     # assert only one of min_tokens_per_step, tokens_per_step, max_tokens_per_step is set
     assert sum([args.min_tokens_per_step is not None, 
                 args.tokens_per_step is not None, 
@@ -343,6 +378,10 @@ if __name__ == "__main__":
         "dape_alibi":       (DAPEALiBiModelArgs,    DAPEALiBiTransformer         ),
         "cope":             (CoPEModelArgs,         CoPETransformer              ),
         "cable":            (CABLEModelArgs,        CABLETransformer             ),
+        "cable_ssmax":      (CABLESSMaxModelArgs,   CABLESSMaxTransformer        ),
+        "nape_ssmax":       (ALiBiSSMaxModelArgs,   ALiBiSSMaxTransformer        ),
+        "kerple_ssmax":     (KerpleSSMaxModelArgs,  KerpleSSMaxTransformer       ),
+        "dape_kerple_ssmax": (DAPEKerpleSSMaxModelArgs, DAPEKerpleSSMaxTransformer),
         "cope_ssmax":       (CoPESSMaxModelArgs,    CoPESSMaxTransformer         ),
         "dape_alibi_noresid": (DAPEALiBiModelArgs,  DAPEALiBiNoResidTransformer  ),
         "dape_alibi_eq2":   (DAPEALiBiEq2ModelArgs, DAPEALiBiEq2Transformer      ),
@@ -358,6 +397,8 @@ if __name__ == "__main__":
         "l15": ModelArgs(dim=1152, n_layers=15, n_heads=24, ffn_dim_multiplier=2),
         "l18": ModelArgs(dim=1536, n_layers=18, n_heads=32, ffn_dim_multiplier=2),
         "l24": ModelArgs(dim=2048, n_layers=24, n_heads=64, ffn_dim_multiplier=2),
+        # 1.1B do paper do BAM (Tabela 1): 15 camadas, hidden 2048, 32 cabecas, FFN 4x2048, sem GQA. Usar --learning_rate 3e-4
+        "bam1b": ModelArgs(dim=2048, n_layers=15, n_heads=32, ffn_dim_multiplier=4),
         # "llama1b": ModelArgs(dim=2048, n_layers=16, n_heads=32, ffn_dim_multiplier=4),
         "llama1b": ModelArgs(dim=2048, n_layers=16, n_heads=32, ffn_dim_multiplier=4,   n_kv_heads=8),
         "llama8b": ModelArgs(dim=4096, n_layers=32, n_heads=32, ffn_dim_multiplier=3.5, n_kv_heads=8),
@@ -383,16 +424,24 @@ if __name__ == "__main__":
         model_config.prior_dir_init = args.prior_dir_init
         model_config.prior_beta_max = args.prior_beta_max
         model_config.prior_static = args.prior_static
+        model_config.softmax_eps = args.softmax_eps
+        model_config.prior_pow_clamp = args.prior_pow_clamp
+        model_config.prior_norm_clamp = args.prior_norm_clamp
     if args.position_encoding == "cabam_gated_ssmax":
         model_config.alpha_scale_init = args.alpha_scale_init
         model_config.beta_scale_init = args.beta_scale_init
         model_config.prior_clamp = args.prior_clamp
     if "ssmax" in args.position_encoding:
         model_config.seq_scale = not args.no_seq_scale
-    if args.position_encoding in {"cope", "dape_alibi", "dape_alibi_noresid", "cope_ssmax", "dape_alibi_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2"}:
+    if args.position_encoding in {"cope", "dape_alibi", "dape_alibi_noresid", "cope_ssmax", "dape_alibi_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2", "dape_kerple_ssmax"}:
         model_config.grad_checkpoint = bool(args.grad_checkpoint)
-    if args.position_encoding in {"dape_alibi", "dape_alibi_noresid", "dape_alibi_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2"}:
+    if args.position_encoding in {"dape_alibi", "dape_alibi_noresid", "dape_alibi_ssmax", "dape_alibi_ssmax_pein", "dape_alibi_eq2", "dape_kerple_ssmax"}:
         model_config.dape_mlp_width = args.dape_mlp_width
+    if args.position_encoding == "dape_kerple_ssmax":
+        model_config.dape_residual = not args.dape_no_residual
+    if args.position_encoding == "nape_ssmax":
+        # NAPE: por padrao metade das cabecas com ALiBi (primeiras) e metade NoPE
+        model_config.nape_alibi_heads = args.nape_alibi_heads if args.nape_alibi_heads > 0 else model_config.n_heads // 2
     if args.position_encoding in {"cope", "cope_ssmax"}:
         model_config.cope_npos_max = args.cope_npos_max
         model_config.cope_gate_mode = args.cope_gate_mode
@@ -564,6 +613,7 @@ if __name__ == "__main__":
     monitor0 = StateMonitor(args, dataset_args, model_config, raw_model, optimizer, step_correction, rank=ddp_rank)
                             
     _ptrace = [] if (args.param_trace and ddp_rank == 0) else None
+    _prior_trace = [] if (args.prior_trace and ddp_rank == 0) else None
     _probe_batch = None
 
     # for step in range(args.num_iterations + 1):
@@ -674,6 +724,16 @@ if __name__ == "__main__":
         if ddp:
             dist.all_reduce(lossf, op=dist.ReduceOp.AVG)
         lossf = lossf.item()
+        # (14/12) Teste de grad accumulation/DDP: so com CABAM_GRADDUMP=<dir> no ambiente.
+        # Grava, por rank, o grad ja sincronizado (pre-clip) no step 0 e um resumo dos params a cada step.
+        _gd = os.environ.get("CABAM_GRADDUMP", "")
+        if _gd:
+            os.makedirs(_gd, exist_ok=True)
+            if step == 0:
+                torch.save({n: p.grad.detach().float().cpu() for n, p in raw_model.named_parameters() if p.grad is not None},
+                           os.path.join(_gd, f"grad_step0_rank{ddp_rank}.pt"))
+                torch.save({"lossf": lossf, "grad_accum_steps": grad_accum_steps, "world": ddp_world_size},
+                           os.path.join(_gd, f"meta_rank{ddp_rank}.pt"))
         
         # --- diagnóstico: grad só dos parâmetros do prior (pré-clip) ---
         with torch.no_grad():
@@ -752,9 +812,15 @@ if __name__ == "__main__":
         print0(f"[prior] step {step} | {stat_monitor.report()} | "
        f"grad_norm {prior_grad_norm.item():.3e} | grad_max {prior_max.item():.3e} | "
        f"finite {prior_finite} | total_norm {norm.item():.3e}")
+        if _prior_trace is not None:
+            _prior_trace.append({"step": step, "loss": lossf, "total_norm": norm.item(), **getattr(stat_monitor, "last_signed", {})})
+            torch.save(_prior_trace, args.prior_trace)
         
         if lossf == lossf and norm == norm: # check for NaN
             optimizer.step()
+            if os.environ.get("CABAM_GRADDUMP", ""):
+                torch.save({n: p.detach().float().cpu() for n, p in raw_model.named_parameters()},
+                           os.path.join(os.environ["CABAM_GRADDUMP"], f"params_step{step}_rank{ddp_rank}.pt"))
         else:
             print0("NaN Loss, Stop Training")
             if _ptrace is not None:

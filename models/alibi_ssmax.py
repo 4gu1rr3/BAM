@@ -23,6 +23,10 @@ class ALiBiSSMaxModelArgs:
     max_seq_len: int = 1024
 
     seq_scale: bool = True
+    # NAPE (Vasylenko et al., ICLR 2026): as primeiras nape_alibi_heads cabecas usam ALiBi com as
+    # inclinacoes exponenciais originais calculadas sobre essas A cabecas; as demais tem inclinacao 0
+    # (NoPE). Igual em todas as camadas, fixo. 0 = ALiBi em todas as cabecas (comportamento antigo).
+    nape_alibi_heads: int = 0
 
 
 class RMSNorm(torch.nn.Module):
@@ -176,7 +180,12 @@ class ALiBiSSMaxTransformer(nn.Module):
         self.norm = RMSNorm(params.dim, eps=params.norm_eps)
         self.output = nn.Linear(params.dim, params.vocab_size, bias=False)
 
-        slopes = self.get_slopes(params.n_heads)
+        A = int(getattr(params, "nape_alibi_heads", 0) or 0)
+        if A > 0:
+            assert A <= params.n_heads, f"nape_alibi_heads={A} > n_heads={params.n_heads}"
+            slopes = self.get_slopes(A) + [0.0] * (params.n_heads - A)
+        else:
+            slopes = self.get_slopes(params.n_heads)
         self.register_buffer("slopes", torch.tensor(slopes).reshape(params.n_heads), persistent=False)
 
     def forward(self, tokens: torch.Tensor, seq_codes: Optional[torch.Tensor] = None,
